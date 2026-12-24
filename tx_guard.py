@@ -84,7 +84,7 @@ SPLICE_RE = re.compile(r"\\\r?\n")  # bash joins the halves of a word split by a
 DESPLICE_RE = re.compile(r"''|\"\"|[\\`^](?=[A-Za-z])")  # ca''st, ca\st, c`ast, c^ast
 SQUASH_RE = re.compile(r"[\"'`\\]|\s{0,8}\+\s{0,8}")  # --broad"cast", 'eth_send' + 'RawTransaction'
 QUOTED = r"\"((?:[^\"\\]|\\.)*)\"|'([^']*)'"
-QUOTE_SPANS_RE = re.compile(r"(?<!\\)\"(?:[^\"\\`]|[\\`].)*\"|'[^']*'")
+QUOTE_SPANS_RE = re.compile(r"(?<!(?<!\\)\\)\"(?:[^\"\\`]|[\\`].)*\"|'[^']*'")
 NEST_RES = (
     re.compile(rf"(?i)(?:^|[\s;&|(`\"'])(?:ba|z|da|k|fi)?sh(?:\.exe)?\s+(?:--?[\w-]+\s+)*?-[a-zA-Z]*c[a-zA-Z]*\s+"
                rf"(?:{QUOTED}|(\S+))"),
@@ -783,8 +783,9 @@ def search_args(words: list[str]) -> tuple[list[str], list[str], set[str]]:
     return patterns, files + plain, options
 
 
-def opened_files(seg: str, readers: set[str], names_opened: bool) -> list[str]:
-    """Secret files opened by the first command of seg that is in readers."""
+def opened_files(seg: str, readers: set[str], names_opened: bool, unseen: bool = False) -> list[str]:
+    """Secret files opened by the first command of seg that is in readers. unseen: its output is discarded, which
+    excuses a search but not commands that can also write files (cp, sort -o, sed w)."""
     words = [m.group(0) for m in WORD_RE.finditer(seg)]
     start = next((i for i, w in enumerate(words) if command_name(w) in readers), None)
     if start is None:
@@ -793,7 +794,7 @@ def opened_files(seg: str, readers: set[str], names_opened: bool) -> list[str]:
     if name in SEARCH_TOOLS:
         patterns, files, options = search_args(words)
         names_only = options & SEARCH_NAMES[SEARCH_TOOLS[name]]
-        if names_only and not names_opened:
+        if (names_only or unseen) and not names_opened:
             return []
         if names_opened and not files and not names_only and not options & {"v", "invert-match"}:
             files = patterns  # ls -a | grep .env | xargs cat
@@ -808,15 +809,15 @@ def secret_read(seg: str, word: str, printing: bool, piped_on: bool, names_opene
     """Reason when seg puts a secret file in the transcript. whole: seg is a complete command, so a reader that
     follows other words counts too."""
     outer = QUOTE_SPANS_RE.sub("''", split_subshells(seg)[0])
-    if DISCARD_RE.search(outer) and not re.search(r">&\s*2|/dev/(?:std|tty)", outer):
-        return None
+    # grep KEY .env > /dev/null 2>&1 prints nothing; a second > would write somewhere else
+    unseen = bool(DISCARD_RE.search(outer)) and outer.count(">") == 1 + outer.count("2>")
     read = REDIRECT_RE.sub(" ", seg)
     flags = QUOTE_SPANS_RE.sub("''", read)
     copy = COPY_TO_RE.match(read.lstrip("( "))
     if copy:
         files = secret_files(" " + copy.group(1))
     elif word in SEARCH_TOOLS:
-        files = opened_files(read, {word}, names_opened)
+        files = opened_files(read, {word}, names_opened, unseen)
     elif word in IN_PLACE_RES and IN_PLACE_RES[word].search(flags) and "/dev/" not in read:
         files = []
     elif word in TEXT_WORDS and not (piped_on or READ_CALL_RE.search(read) or READER_RE.search(flags[len(word):])
@@ -836,7 +837,7 @@ def secret_read(seg: str, word: str, printing: bool, piped_on: bool, names_opene
         if named:
             return f"hands the name of a secret file ({named[0]}) to a command that reads it."
     if whole and word not in TEXT_WORDS | {"git"} | READ_WORDS and read.count('"') % 2 == 0:
-        files = opened_files(split_subshells(read)[0], WRAPPED_WORDS, names_opened)
+        files = opened_files(split_subshells(read)[0], WRAPPED_WORDS, names_opened, unseen)
         if files:
             return f"reads secret file {files[0]} into the transcript. Use the tool that consumes it."
     return None
@@ -977,13 +978,17 @@ def check_secret_echo(cmd: str, depth: int = 0, whole: bool = False) -> str | No
         if word == "done" and printed and secret_files(seg):
             return f"prints secret file {secret_files(seg)[0]} line by line."
         text = FILE_VAR_RE.sub(lambda m: held.get(m.group(1), m.group(0)), seg) if held else seg
+        # echo "cat .env" > r.sh; bash r.sh: the text goes to another command, like a pipe
+        run_later = word in TEXT_WORDS and ">" in seg and runs_written_file(
+            seg, cmd[cmd.find(seg) + len(seg):][:LATER_WINDOW])
         reason = not (fm and whole) and secret_read(
-            text, word, bool(printing) and word not in ("git", "gh"), piped_on, names_opened,
+            text, word, bool(printing) and word not in ("git", "gh"), piped_on or run_later, names_opened,
             whole and not (am and seg.strip().startswith("$")))
         if reason:
             return reason
         if HTTP_CLIENT_RE.search(vis) and word not in ECHO_WORDS | READER_WORDS:
-            sent = REDIRECT_RE.sub(" ", vis if "wget" in vis else re.sub(r"\s-O(?=\s)", " ", vis))  # curl -O has no value
+            tool = HTTP_CLIENT_RE.search(vis).group(0).lower()
+            sent = REDIRECT_RE.sub(" ", vis if tool == "wget" else re.sub(r"\s-O(?=\s)", " ", vis))  # curl -O has no value
             sent = URL_RE.sub(" ", NOT_SENT_RE.sub(" ", sent))
             files = secret_files(SENT_FROM_RE.sub(" ", sent))
             if files:
@@ -1140,25 +1145,13 @@ def command_text(tool: str, ti: dict) -> str:
     return "\n".join(parts)
 
 
-COMMENT_RE = re.compile(rf"({QUOTE_SPANS_RE.pattern})|(?<!\S)#[^\n]*")
-HASH_RE = re.compile(r"(?<!\S)#")
-CMD_SHELL_RE = re.compile(r"(?i)\bcmd(?:\.exe)?[\"']?\s+/")  # cmd has no # comments
+COMMENT_RE = re.compile(rf"({QUOTE_SPANS_RE.pattern})|(?<!\S)(?<!\\\s)#(?!>)[^\n]*")
 ASSIGNED_RE = re.compile(r"(?:^|[\s;&|(])\$?([A-Za-z_]\w*)\s*=\s*(?:\"([^\"\n]*)\"|'([^'\n]*)'|([^\s;&|\"']+))")
 
 
 def without_comments(cmd: str) -> str:
     """An RPC URL in a comment is not a target: cast send ... # --rpc-url http://127.0.0.1:8545"""
     return COMMENT_RE.sub(lambda m: m.group(1) or "", cmd) if "#" in cmd else cmd
-
-
-def without_plain_comments(cmd: str) -> str:
-    """Comments may mention a send or a secret file. One that holds a quote stays: it could be part of a string."""
-    lines = cmd.split("\n")
-    for i, line in enumerate(lines):
-        m = HASH_RE.search(line, max(map(line.rfind, "\"'`")) + 1) if "#" in line else None
-        if m:
-            lines[i] = line[:m.start()]
-    return "\n".join(lines)
 
 
 def with_named_tools(cmd: str) -> str:
@@ -1174,14 +1167,12 @@ def with_named_tools(cmd: str) -> str:
 
 
 def check_command(command: str) -> str | None:
-    if "#" in command and not CMD_SHELL_RE.search(command):
-        command = without_plain_comments(command)
     for v, captured in shell_variants(command):
         despliced, concat = DESPLICE_RE.sub("", v), CONCAT_RE.sub("", v)
         # Both readings of quoted separators are checked: which quotes pair up depends on the shell.
         joined, joined_despliced = (join_quoted(blank_data_heredocs(t)) for t in (v, despliced))
         readings = dict.fromkeys((v, despliced, SQUASH_RE.sub("", v), joined, joined_despliced, SQUASH_RE.sub("", joined),
-                                  without_comments(v), with_named_tools(without_comments(v))))
+                                  without_comments(v), with_named_tools(v), with_named_tools(without_comments(v))))
         reason = next(filter(None, map(check_broadcast, readings)), None)
         if not reason and not captured:
             reason = (check_secret_echo(v) or (despliced != v and check_secret_echo(despliced)) or

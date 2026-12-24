@@ -62,7 +62,7 @@ echo '{"tool_name":"Bash","tool_input":{"command":"cast block-number --rpc-url m
 python tests/test_tx_guard.py
 ```
 
-`python -m pytest -q tests/test_tx_guard.py` also works. There are 541 cases: 354 that must be blocked and 187 that must pass. Each one starts the hook in a fresh process, so the run takes a minute or two and prints nothing until the end. The commands in the cases are never executed.
+`python -m pytest -q tests/test_tx_guard.py` also works. There are 551 cases: 365 that must be blocked and 186 that must pass. Each one starts the hook in a fresh process, so the run takes a minute or two and prints nothing until the end. The commands in the cases are never executed.
 
 ## How it works
 
@@ -83,7 +83,7 @@ python tests/test_tx_guard.py
 - Secret files and variables are matched by name. These pass: `.envrc`, `~/.aws/credentials`, `$DATABASE_URL`, `git add .env`, a recursive search (`grep -r PRIVATE_KEY .`), a partial glob (`cat .en*`), other env file names (`cat prod.env`), a file name held in a list file (`xargs cat < list`), a secret file that is renamed or compressed first, and one sent with `tar`, `scp` or `nc`.
 - Only EVM tools are recognised: Foundry, Hardhat, Truffle, Brownie, Ape, web3.py, ethers, viem and raw JSON-RPC. Solana and other command lines pass.
 - If the guard hits an internal error, it blocks input that looks like a broadcast or a secret. Ordinary calls still pass, so a risky call that does not look risky would get through.
-- It also blocks some harmless calls, such as sending to a local chain through a variable instead of a literal URL.
+- It also blocks some harmless calls, such as sending to a local chain through a variable instead of a literal URL, or a comment that mentions a live send.
 - A command of tens of thousands of characters can run past the 15 second timeout. `onFailure` is what blocks it.
 - Needs Python 3.11 or later. Tested on Windows with Python 3.11 and 3.13, not yet on Linux or macOS.
 
