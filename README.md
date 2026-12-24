@@ -62,7 +62,7 @@ echo '{"tool_name":"Bash","tool_input":{"command":"cast block-number --rpc-url m
 python tests/test_tx_guard.py
 ```
 
-`python -m pytest -q tests/test_tx_guard.py` also works. There are 399 cases: 264 that must be blocked and 135 that must pass. Each one starts the hook in a fresh process, so the run takes a minute or two and prints nothing until the end. The commands in the cases are never executed.
+`python -m pytest -q tests/test_tx_guard.py` also works. There are 417 cases: 275 that must be blocked and 142 that must pass. Each one starts the hook in a fresh process, so the run takes a minute or two and prints nothing until the end. The commands in the cases are never executed.
 
 ## How it works
 

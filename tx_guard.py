@@ -141,9 +141,15 @@ def shell_variants(cmd: str, depth: int = 0, captured: bool = False) -> list[tup
 
 
 def segments(cmd: str) -> list[str]:
-    """Split on ; && || | and newlines, but not inside $(...) (its body is one command's argument).
-    An unbalanced $( (for example quoted text) falls back to the plain split."""
-    naive = [s.strip() for s in SEG_SPLIT.split(cmd) if s.strip()]
+    return [seg for seg, _ in split_segments(cmd)]
+
+
+def split_segments(cmd: str) -> list[tuple[str, str]]:
+    """(segment, separator after it). Split on ; && || | and newlines, but not inside $(...) (its body is
+    one command's argument). An unbalanced $( (for example quoted text) falls back to the plain split."""
+    ends = [(m.start(), m.end(), m.group(0)) for m in SEG_SPLIT.finditer(cmd)] + [(len(cmd), len(cmd), "")]
+    starts = [0] + [end for _, end, _ in ends]
+    naive = [(cmd[a:b].strip(), sep) for a, (b, _, sep) in zip(starts, ends) if cmd[a:b].strip()]
     if "$(" not in cmd:
         return naive
     out, depth, start, i, n = [], 0, 0, 0, len(cmd)
@@ -157,12 +163,12 @@ def segments(cmd: str) -> list[str]:
             continue
         m = SEG_SPLIT.match(cmd, i)
         if m:
-            out.append(cmd[start:i])
+            out.append((cmd[start:i], m.group(0)))
             start = i = m.end()
             continue
         i += 1
-    out.append(cmd[start:])
-    return naive if depth else [s.strip() for s in out if s.strip()]
+    out.append((cmd[start:], ""))
+    return naive if depth else [(s.strip(), sep) for s, sep in out if s.strip()]
 
 
 def leading_word(seg: str) -> str:
@@ -550,7 +556,14 @@ GREP_PATTERN_RE = re.compile(r"(?i)^(.*?\b(?:grep|rg|ag|findstr)(?:\.exe)?\s+(?:
 # -q, -l or -c, but not the value of another flag (rg -tcpp, grep -eclient)
 GREP_SILENT_RE = re.compile(r"(?<!\S)(?:-(?!\w*[efgtmjrdABCDGMT])\w*[qlc]\w*|--quiet|--count|--files-with-matches)(?!\S)")
 GREP_FLAG_ARG_RE = re.compile(r"(?<!\S)-(?:[A-Za-z]*[efgG]|-(?:reg|fil|i?glob|inc))")  # -e KEY, -g .env: no pattern to skip
-PIPED_ON_RE = r"\s*\|(?!\||\s*(?:sudo\s+)?tee\b)"  # echo .env | xargs cat
+# A pipeline stage that opens the files it is given: xargs cat, while read f; do cat $f
+NAMES_READ_RE = re.compile(r"(?i)^(?:sudo\s+)?(?:xargs\b.*(?<![\w.-])(?:" + "|".join(sorted(READ_WORDS - {"xargs"})) +
+                           r")(?![\w.-])|while\b.*\bread\b)")
+# Which files a search covers: rg -g, rg --glob, ag -G, grep --include. Excluded files are not searched.
+GLOB_ARG_RE = re.compile(r"(?<!\S)(?:-[A-Za-z]*[gG]|--i?glob|--include)(?:=|\s*)(\"[^\"]*\"|'[^']*'|[^\s\"']+)")
+INCLUDE_ARG_RE = re.compile(r"(?<!\S)--include(?:=|\s+)(\"[^\"]*\"|'[^']*'|[^\s\"']+)")
+EXCLUDE_ARG_RE = re.compile(r"(?<!\S)--(?:exclude|ignore)[\w-]*(?:=|\s+)(?:\"[^\"]*\"|'[^']*'|\S+)")
+FIND_READ_RE = re.compile(r"(?i)-(?:exec|execdir|ok)\s+(?:" + "|".join(sorted(READ_WORDS)) + r")(?![\w.-])")
 # What curl and wget send: everything except URLs, client certificates, config and output files.
 NOT_SENT_RE = re.compile(r"(?:^|\s)(?:-[EKoO]|--(?:cert|key|cacert|capath|proxy-cert|proxy-key|netrc-file|config|output|"
                          r"output-document|certificate|private-key|ca-certificate))(?:=|\s+)(?:\"[^\"]*\"|'[^']*'|\S+)")
@@ -630,6 +643,25 @@ def secret_refs(seg: str, literal_single_quotes: bool = False) -> list[str]:
     return names
 
 
+def pipeline(cmd: str) -> list[tuple[str, bool, bool]]:
+    """(segment, its output goes to another command, a later stage opens the files it names). tee passes its
+    input along, so tee alone does not count as another command."""
+    out, onward, opened = [], False, False
+    parts = split_segments(cmd)
+    for i in range(len(parts) - 1, -1, -1):
+        seg, sep = parts[i]
+        following = parts[i + 1][0] if sep == "|" and i + 1 < len(parts) else ""
+        onward = bool(following) and (leading_word(following) != "tee" or onward)
+        opened = bool(following) and (bool(NAMES_READ_RE.match(following)) or opened)
+        out.append((seg, onward, opened))
+    return out[::-1]
+
+
+def secret_globs(word: str, seg: str) -> list[str]:
+    values = [v.strip("\"'") for v in (INCLUDE_ARG_RE if word == "grep" else GLOB_ARG_RE).findall(seg)]
+    return [v for v in values if not v.startswith("!") and GLOB_SECRET_RE.search(v)]
+
+
 def secret_files(text: str) -> list[str]:
     return [f for f in SECRET_FILE_RE.findall(text) if not SAFE_ENV_SUFFIX.search(f)]
 
@@ -665,7 +697,7 @@ def check_secret_echo(cmd: str, depth: int = 0) -> str | None:
     aliases: dict[str, bool] = {}  # k=$PRIVATE_KEY; echo $k  (name -> referenced only as $name)
     literal: set[str] = set()  # names assigned a visible literal (RPC=http://127.0.0.1:8545, for R in url...)
     keys_only = not DYNAMIC_ENV_RE.search(cmd)
-    for seg in segments(cmd):
+    for seg, piped_on, names_opened in pipeline(cmd):
         word = leading_word(seg)
         vis, bodies = split_subshells(seg)  # echo "$(cast call ... --rpc-url $RPC)" prints cast's output
         vis = NEUTRAL_REF_RE.sub("0", vis)
@@ -729,18 +761,26 @@ def check_secret_echo(cmd: str, depth: int = 0) -> str | None:
         if copy:
             read = " " + copy.group(1)
         elif word in ("grep", "rg", "ag"):  # the first argument is a pattern; -q, -l and -c print no lines
-            if GREP_SILENT_RE.search(flags):
+            globs = secret_globs(word, read)
+            read = EXCLUDE_ARG_RE.sub(" ", read)
+            if GREP_SILENT_RE.search(flags) and not names_opened:
                 read = ""
+            elif globs:
+                return f"searches secret files ({globs[0]}), which puts their contents in the transcript."
             elif not GREP_FLAG_ARG_RE.search(flags):
                 read = GREP_PATTERN_RE.sub(r"\1", read, count=1)
         elif word == "sed" and re.search(r"\s(?:-[a-zA-Z]*i|--in-place)", flags):
             read = ""
         elif (word in TEXT_WORDS and not SUBSHELL_RE.search(read) and not READ_CALL_RE.search(read)
-              and not READER_RE.search(read[len(word):]) and not re.search(re.escape(seg) + PIPED_ON_RE, cmd)):
+              and not READER_RE.search(read[len(word):]) and not piped_on):
             read = ""
         files = secret_files(read)
         if files and (word in READ_WORDS or printing or READ_CALL_RE.search(seg) or seg.lstrip().startswith("<")):
             return f"reads secret file {files[0]} into the transcript. Use the tool that consumes it."
+        if names_opened or (word == "find" and FIND_READ_RE.search(read)):
+            named = secret_files(read) or (GLOB_SECRET_RE.findall(read) if word == "find" else [])
+            if named:
+                return f"hands the name of a secret file ({named[0]}) to a command that reads it."
         if HTTP_CLIENT_RE.search(vis) and word not in ECHO_WORDS | READER_WORDS:
             sent = URL_RE.sub(" ", NOT_SENT_RE.sub(" ", REDIRECT_RE.sub(" ", vis)))
             files = secret_files(SENT_FROM_RE.sub(" ", sent))
