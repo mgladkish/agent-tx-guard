@@ -84,12 +84,14 @@ SPLICE_RE = re.compile(r"\\\r?\n")  # bash joins the halves of a word split by a
 DESPLICE_RE = re.compile(r"''|\"\"|[\\`^](?=[A-Za-z])")  # ca''st, ca\st, c`ast, c^ast
 SQUASH_RE = re.compile(r"[\"'`\\]|\s{0,8}\+\s{0,8}")  # --broad"cast", 'eth_send' + 'RawTransaction'
 QUOTED = r"\"((?:[^\"\\]|\\.)*)\"|'([^']*)'"
+QUOTE_SPANS_RE = re.compile(r"(?<!\\)\"(?:[^\"\\`]|[\\`].)*\"|'[^']*'")
 NEST_RES = (
     re.compile(rf"(?i)(?:^|[\s;&|(`\"'])(?:ba|z|da|k|fi)?sh(?:\.exe)?\s+(?:--?[\w-]+\s+)*?-[a-zA-Z]*c[a-zA-Z]*\s+"
                rf"(?:{QUOTED}|(\S+))"),
     re.compile(rf"(?i)\b(?:powershell|pwsh)(?:\.exe)?\b[^\n]*?\s-(?:c|command)\s+(?:{QUOTED}|([^\n]+))"),
     re.compile(rf"(?i)\bcmd(?:\.exe)?\s+(?:/[a-z]\s+)*?/[ck]\s+(?:{QUOTED}|([^\n]+))"),
     re.compile(rf"(?i)(?:^|[\s;&|(])(?:iex|Invoke-Expression|eval)\s+(?:{QUOTED}|([^\n|;]+))"),
+    re.compile(rf"(?i)(?:^|[\s;&|(])(?:ssh|watch|su|script)\s[^\n|;]{{0,400}}(?:{QUOTED})"),
 )
 ENCODED_RE = re.compile(r"(?i)\s-e(?:c|nc\w*)?\s+([A-Za-z0-9+/]{8,}={0,2})")
 B64_HINT_RE = re.compile(r"(?i)base64\s+(?:-d|--decode|-D)\b|FromBase64String|b64decode|atob\s*\(|certutil\s+-decode")
@@ -178,9 +180,13 @@ def leading_word(seg: str) -> str:
             continue
         if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", t):  # VAR=value prefix
             continue
-        base = re.split(r"[\\/]", t)[-1].lower()
-        return re.sub(r"\.(exe|cmd|bat|ps1)$", "", base)
+        return command_name(t)
     return ""
+
+
+def command_name(word: str) -> str:
+    base = re.split(r"[\\/]", word.strip("\"'`(){}@"))[-1].lower()
+    return re.sub(r"\.(exe|cmd|bat|ps1)$", "", base)
 
 
 @functools.lru_cache(maxsize=64)
@@ -264,7 +270,7 @@ WALLET_KEY_PRINT = {"new", "n", "new-mnemonic", "nm", "private-key", "pk", "decr
 def positionals(rest: str, n: int = 3) -> list[str]:
     """First n non-flag words of rest (quotes, commas and parens dropped; known value flags skip their value)."""
     out, skip = [], False
-    for w in (m.group(0) for m in re.finditer(r"[^\s\"'`,()]+", rest)):
+    for w in (m.group(0) for m in re.finditer(r"[^\s\"'`,()\[\]]+", rest)):
         if skip:
             skip = False
             continue
@@ -342,10 +348,26 @@ def script_forks(rest: str) -> str | None:
     return None
 
 
+LATER_WINDOW = 2_000  # how far ahead to look for the run of a script that was just written
+WRITTEN_RE = re.compile(r"(?:>>?|\btee\s+(?:-a\s+)?)\s*[\"']?([^\s\"'|;&<>]+)")
+
+
+def runs_written_file(head: str, later: str) -> bool:
+    """later runs the file that head writes: echo ... > s.sh; bash s.sh"""
+    m = WRITTEN_RE.search(head)
+    name = re.split(r"[\\/]", m.group(1))[-1] if m else ""
+    return bool(name) and name in later and bool(re.search(
+        rf"(?:(?:^|[\n;&|(])[ \t]*|\b(?:(?:ba|z|da|k)?sh|source|python3?|node|pwsh)\s+(?:-\S+\s+){{0,5}})[\"']?"
+        rf"(?:[^\s\"';&|]{{0,200}}[\\/])?{re.escape(name)}(?![\w.-])", later))
+
+
 def reader_exempt(text: str, pos: int, piped_shell: bool) -> bool:
     """A grep/git/echo/... segment only mentions the command, unless it runs it (pipe into a shell,
-    $(...), backticks, PowerShell (...), find -exec, awk system())."""
+    $(...), backticks, PowerShell (...), find -exec, awk system(), a script written and then run)."""
     if piped_shell or segment_word_at(text, pos) not in READER_WORDS:
+        return False
+    rest = rest_of_segment(text, pos)
+    if ">" in rest and runs_written_file(rest, text[pos + len(rest):pos + len(rest) + LATER_WINDOW]):
         return False
     return not SUBSHELL_RE.search(text, max(segment_start(text, pos), pos - REST_WINDOW), pos)
 
@@ -381,9 +403,12 @@ def probe_local(url: str) -> str:
     cannot be checked, else 'other'."""
     if time.monotonic() - STARTED > 5:  # several slow ports must not outlast the hook timeout
         return "unknown"
-    u = urllib.parse.urlsplit(re.sub(r"(?i)^ws", "http", url))
-    host = (u.hostname or "127.0.0.1").strip("[]")
-    port = u.port or (443 if u.scheme == "https" else 80)
+    try:
+        u = urllib.parse.urlsplit(re.sub(r"(?i)^ws", "http", url))
+        host = (u.hostname or "127.0.0.1").strip("[]")
+        port = u.port or (443 if u.scheme == "https" else 80)
+    except ValueError:  # http://127.0.0.1:85455 has no such port
+        return "unknown"
     try:
         # Windows takes about 2 s to report a refused port, so a shorter timeout would hide the refusal.
         with socket.create_connection((host, port), timeout=4.0, all_errors=True):
@@ -432,12 +457,13 @@ def is_local_net(net: str) -> bool:
 
 
 def blank_data_heredocs(cmd: str) -> str:
-    """Blank heredoc bodies that cat/tee only write to a file (data, not commands; running that file
-    later is out of scope, see the docstring). Bodies fed to a shell, python or a pipe stay."""
+    """Blank heredoc bodies that cat/tee only write to a file (data, not commands). Bodies fed to a shell,
+    python or a pipe stay, and so do scripts that the same command runs."""
     def sub(m: re.Match) -> str:
         line_start = cmd.rfind("\n", 0, m.start()) + 1
         head = cmd[line_start:m.start(3)]
-        if leading_word(head) in ("cat", "tee") and "|" not in head:
+        if leading_word(head) in ("cat", "tee") and "|" not in head and not runs_written_file(
+                head, cmd[m.end():m.end() + LATER_WINDOW]):
             return m.group(0)[:m.start(3) - m.start()] + "\n" * m.group(3).count("\n") + m.group(0)[m.end(3) - m.start():]
         return m.group(0)
     return HEREDOC_RE.sub(sub, cmd) if "<<" in cmd else cmd
@@ -452,6 +478,26 @@ def join_quoted(text: str) -> str:
             return quote + join_quoted(body) + quote
         return quote + HELP_RE.sub(" ", SEG_SPLIT.sub(" ", body)) + quote
     return QUOTE_SPANS_RE.sub(sub, text)
+
+
+SHELL_INPUT_RE = re.compile(r"(?i)(?<![\w.-])(?:(?:ba|z|da|k|fi|s)?sh|pwsh|powershell|cmd|wsl)(?![\w.-])")
+BACKTICKS_RE = re.compile(r"('[^']*')|`([^`]*)`")
+# & between commands and the braces of a block, but not 2>&1, ${X}, {} or a {a,b} list
+BLOCK_RE = re.compile(rf"({QUOTE_SPANS_RE.pattern})|(?<![&<>|])&(?![&>])|"
+                      r"(?<![$\w.,@{}])\{(?![{},]|[^\s{},]*,[^\s{}]*\})|(?<=[\s;])\}")
+
+
+def shell_text(cmd: str) -> str:
+    """cmd with quoted separators and heredoc text blanked (unless a shell runs that text), `x` and <(x) written
+    as $(x), and a semicolon for & and for the braces of a block."""
+    def heredoc(m: re.Match) -> str:
+        if SHELL_INPUT_RE.search(cmd[cmd.rfind("\n", 0, m.start()) + 1:m.start(3)]):
+            return m.group(0)
+        return cmd[m.start():m.start(3)] + cmd[m.end(3):m.end()]
+    text = without_comments(HEREDOC_RE.sub(heredoc, cmd) if "<<" in cmd else cmd)
+    text = BACKTICKS_RE.sub(lambda m: m.group(1) or f"$({m.group(2)})", text)
+    text = join_quoted(text).replace("|&", "|").replace("<(", "$(")
+    return BLOCK_RE.sub(lambda m: m.group(1) or ";", text)
 
 
 def check_broadcast(cmd: str) -> str | None:
@@ -519,14 +565,25 @@ ECHO_WORDS = {"echo", "printf", "print", "write-output", "write-host", "write", 
               "set-content", "add-content", "tee-object", "set-clipboard", "clip", "puts"}
 PRINT_CALL_RE = re.compile(r"(?i)\bprint\b|\bpprint\s*\(|console\.\w+\s*\(|sys\.std(?:out|err)\.write|\bputs\b|"
                            r"Write-(?:Host|Output|Information|Warning|Error|Verbose|Debug)\b|\[Console\]::(?:Write|Out)|"
-                           r"\becho\b|(?<!-)\bprintf\b|\bnode(?:\.exe)?\s+(?:-p|--print|-pe)\b|"
+                           r"\becho\b|(?<!-)\bprintf\b|\bnode(?:\.exe)?\s+(?:-\S+\s+){0,9}?(?:-p|--print|-pe)\b|"
                            r"\b(?:logging|logger|log)\.(?:info|debug|warning|warn|error|critical)\s*\(|"
                            r"\b(?:Out-File|Set-Content|Add-Content|Tee-Object|tee|Set-Clipboard)\b|<<<")
-ENV_DUMP_RE = re.compile(r"(?i)^(?:env(?:\s+-(?:0|-null))*|printenv(?:\s+-(?:0|-null))*|set(?:\s+[A-Za-z_]\w*)?|"
+ENV_DUMP_RE = re.compile(r"(?i)^(?:(?:sudo|time|nohup|command|exec|then|do|else|if|while|until|timeout\s+\S+|"
+                         r"nice(?:\s+-n\s+\S+)?|env(?:\s+\w+=\S*)+)\s+)*"
+                         r"(?:env(?:\s+-(?:0|-null))*|printenv(?:\s+-(?:0|-null))*|set(?:\s+[A-Za-z_]\w*)?|"
                          r"export(?:\s+-p)?|declare\s+-x|(?:declare|typeset)\s+-[a-zA-Z]*p[a-zA-Z]*(?:\s+\S+)*|"
+                         r"(?:docker|docker-compose|podman|kubectl)\s(?=(?:.*\s)?(?:exec|run)\s).*\s(?:env|printenv)|"
+                         r"(?:ssh|wsl)\s(?:.*\s)?(?:env|printenv)|"
                          r"\[(?:System\.)?Environment\]::GetEnvironmentVariables\s*\(.*)$")
+ENV_LOOP_RE = re.compile(r"\bfor\s[^\n]{1,80}\bin\s+(?:sorted\()?os\.environ\b[^\n]{0,60}\n[^\n]{0,200}\bprint\s*\(")
+TRACE_RE = re.compile(r"set\s(?:\S+\s+)*?(?:([-+])[a-zA-Z]*x|([-+])o\s+xtrace)")  # set -ex, set -o xtrace, set +x
+TRACED_SHELL_RE = re.compile(r"(?:ba|z|da|k)?sh\s+(?:-\w+\s+)*-\w*[xv]")  # bash -x file
+SOURCED_RE = re.compile(r"(?:source|\.|(?:ba|z|da|k)?sh)\s")
+INDIRECT_RE = re.compile(r"\$\{!\w+\}")
+DESTRUCTURED_RE = re.compile(r"\{([^{}]{0,400})\}\s*=\s*process\.env\b")  # const {PRIVATE_KEY} = process.env
 ENV_DUMP_ANY_RE = re.compile(r"(?i)\[(?:System\.)?Environment\]::GetEnvironmentVariables\s*\(|"
-                             r"\bos\.environ\b(?!\s*(?:\[|\.get\s*\(|\.setdefault|\.pop|\.keys\s*\())|"
+                             r"(?-i:\bENVIRON\b)(?!\s*\[\s*\")|"  # awk
+                             r"(?<![\"'] in )\bos\.environ\b(?!\s*(?:\[|\.get\s*\(|\.setdefault|\.pop|\.keys\s*\())|"
                              r"dict\(\s*os\.environ\s*\)|JSON\.stringify\(\s*process\.env\s*\)|\bprocess\.env\b(?!\s*[.\[])|"
                              r"%ENV\b|\bENV\.(?:to_h|to_a|each|inspect)\b")
 ENV_DRIVE_RE = re.compile(r"(?i)(?:^|[\s(;&|])(?:Get-ChildItem|gci|ls|dir|Get-Item|gi|Get-Content|gc|cat|type|"
@@ -537,33 +594,61 @@ PRINTENV_RE = re.compile(r"(?i)\bprintenv\s+([A-Za-z_]\w*)")
 READ_WORDS = {"cat", "type", "get-content", "gc", "more", "less", "head", "tail", "bat", "nl", "strings", "xxd",
               "od", "sed", "awk", "grep", "rg", "findstr", "select-string", "sls", "copy", "cp", "base64", "sort",
               "uniq", "cut", "tac", "rev", "paste", "column", "jq", "diff", "fc", "comp", "iconv", "certutil",
-              "copy-item", "cpi", "import-csv", "hexdump", "xargs", "ln", "mklink", "new-item", "ni"}
-READ_CALL_RE = re.compile(r"(?i)\bopen\s*\(|read_(?:text|bytes)\s*\(|readFileSync|readFile\s*\(|ReadAll(?:Text|Lines|Bytes)|"
-                          r"\bgit\s+(?:show|diff|cat-file|blame|grep|log\s+-p)\b")
+              "copy-item", "cpi", "import-csv", "hexdump", "xargs", "ln", "mklink", "new-item", "ni", "ag", "egrep",
+              "fgrep", "zgrep", "batcat", "format-hex", "fhx", "fold", "fmt", "expand", "unexpand", "pr", "comm", "join",
+              "tr", "dd", "shuf", "gawk", "mawk"}
+# Readers recognised after other words as well: then cat .env, sudo -u x cat .env, ssh host cat .env
+WRAPPED_WORDS = {"cat", "bat", "batcat", "tac", "nl", "head", "tail", "less", "more", "strings", "xxd", "od", "hexdump",
+                 "base64", "grep", "egrep", "fgrep", "zgrep", "rg", "ag", "sed", "awk", "gawk", "sort", "cut", "get-content",
+                 "gc", "type", "select-string", "sls", "format-hex"}
+READ_CALL_RE = re.compile(r"(?i)\bopen\s*\(|read_(?:text|bytes)\s*\(|readFileSync|readFile\s*\(|createReadStream\s*\(|"
+                          r"ReadAll(?:Text|Lines|Bytes)|"
+                          r"\bgit\s+(?:-[Cc]\s+\S+\s+|-(?![Cc]\s)\S+\s+)*(?:show|diff|cat-file|blame|grep|"
+                          r"(?:log|stash)\b[^|;&\n]{0,300}?\s(?:-p|-u|--patch))\b")
 SECRET_FILE_RE = re.compile(
-    r"(?i)(?:^|[\s'\"/\\(=:<])(\.env(?:\.[\w.-]+)?|[\w.-]+\.(?:pem|key|keystore|p12|pfx)|UTC--[\w.:-]+|"
+    r"(?i)(?:^|[\s'\"/\\(=:<*{},]|:-)(\.env(?:\.[\w.-]+)?|(?:[\w.-]+|(?<=\*))\.(?:pem|key|keystore|p12|pfx)|UTC--[\w.:-]+|"
     r"id_(?:rsa|ed25519|ecdsa)|\.secret|\.netrc|\.(?:bash|zsh)_history|ConsoleHost_history\.txt|"
-    r"\.foundry[\\/]+keystores[\\/]+[^\s'\"|;&<>]+|/proc/[\w$*]+/environ)(?=$|[\s'\")\],;*])")
+    r"\.foundry[\\/]+keystores[\\/]+[^\s'\"|;&<>]+|/proc/[\w$*]+/environ)(?=$|[\s'\")\],;*?{}[]|\.[*?{[])")
 # A file that is only written to prints nothing: echo PORT=3000 > .env, cp .env.example .env
-REDIRECT_RE = re.compile(r"(?<![=-])\d?>>?\s*(?:\"[^\"]*\"|'[^']*'|[^\s;&|<>]+)")
+REDIRECT_RE = re.compile(r"(?<![=<-])\d?>>?\s*(?:\"[^\"]*\"|'[^']*'|[^\s;&|<>]+)")
 COPY_TO_RE = re.compile(r"(?i)^\s*(?:cp|copy|copy-item|cpi)\s+(?:-[a-su-z]+\s+)*(\"[^\"]*\"|'[^']*'|[^\s-]\S*)\s+"
                         r"(?:\"[^\"]*\"|'[^']*'|[^\s-]\S*)\s*$")
 # Commands that print or write the name of a file they are given, not its contents.
 TEXT_WORDS = {"echo", "printf", "print", "puts", "write-output", "write-host", "tee", "tee-object", "set-content",
               "add-content", "out-file"}
 READER_RE = re.compile(r"(?i)(?<![\w.-])(?:" + "|".join(sorted(READ_WORDS)) + r")(?![\w.-])|<")
-GREP_PATTERN_RE = re.compile(r"(?i)^(.*?\b(?:grep|rg|ag|findstr)(?:\.exe)?\s+(?:-\S+\s+)*)(?:\"[^\"]*\"|'[^']*'|\S+)")
-# -q, -l or -c, but not the value of another flag (rg -tcpp, grep -eclient)
-GREP_SILENT_RE = re.compile(r"(?<!\S)(?:-(?!\w*[efgtmjrdABCDGMT])\w*[qlc]\w*|--quiet|--count|--files-with-matches)(?!\S)")
-GREP_FLAG_ARG_RE = re.compile(r"(?<!\S)-(?:[A-Za-z]*[efgG]|-(?:reg|fil|i?glob|inc))")  # -e KEY, -g .env: no pattern to skip
-# A pipeline stage that opens the files it is given: xargs cat, while read f; do cat $f
-NAMES_READ_RE = re.compile(r"(?i)^(?:sudo\s+)?(?:xargs\b.*(?<![\w.-])(?:" + "|".join(sorted(READ_WORDS - {"xargs"})) +
-                           r")(?![\w.-])|while\b.*\bread\b)")
-# Which files a search covers: rg -g, rg --glob, ag -G, grep --include. Excluded files are not searched.
-GLOB_ARG_RE = re.compile(r"(?<!\S)(?:-[A-Za-z]*[gG]|--i?glob|--include)(?:=|\s*)(\"[^\"]*\"|'[^']*'|[^\s\"']+)")
-INCLUDE_ARG_RE = re.compile(r"(?<!\S)--include(?:=|\s+)(\"[^\"]*\"|'[^']*'|[^\s\"']+)")
-EXCLUDE_ARG_RE = re.compile(r"(?<!\S)--(?:exclude|ignore)[\w-]*(?:=|\s+)(?:\"[^\"]*\"|'[^']*'|\S+)")
-FIND_READ_RE = re.compile(r"(?i)-(?:exec|execdir|ok)\s+(?:" + "|".join(sorted(READ_WORDS)) + r")(?![\w.-])")
+READER = r"(?<![\w.-])(?:" + "|".join(sorted(READ_WORDS - {"xargs"})) + r")(?![\w.-])"
+# A pipeline stage that opens the files it is given: xargs cat, while read f; do cat $f, | Get-Content, | % { gc $_ }
+NAMES_READ_RE = re.compile(rf"(?i)^(?:(?:sudo|env|nice|command|nohup|time)\s+)*(?:xargs\b.*{READER}|while\b.*\bread\b|"
+                           rf"(?:get-content|gc|select-string|sls)\b|(?:foreach-object|foreach|%)\s*\{{.*{READER})")
+FIND_READ_RE = re.compile(rf"(?i)\s(?:-(?:exec|ok)(?:dir)?|-x|--exec(?:-batch)?)\s.{{0,300}}?{READER}")
+IN_PLACE_RES = {"sed": re.compile(r"\s(?:-[a-zA-Z]*i|--in-place)"), "perl": re.compile(r"\s-[pnlaw0-9]*i"),
+                "ruby": re.compile(r"\s-[pnlaw0-9]*i")}
+PERL_PRINT_RE = re.compile(r"\s-[a-zA-Z0-9]*p")  # perl -pe prints every line
+LEFT_OUT_RE = re.compile(r"\s(?:(?:!|-not)\s+-\w+|-E|--exclude)[\s=]\s*\S+")  # find ! -name .env, fd -E .env
+DISCARD_RE = re.compile(r"(?:^|[^\d>&])(?:1|&)?>>?\s*(?:/dev/null|\$null|NUL)(?!\S)")
+LOAD_RE = re.compile(r"^(?:\w+=\S*\s+)*(?:read|mapfile|readarray)\b[^<]*?\b(\w+)\s*<(.*)", re.S)  # read x < .env
+FOR_RE = re.compile(r"(?i)for(?:each)?\s*(?:\(\s*)?\$?([A-Za-z_]\w*)\s+in\s+(.*)", re.S)
+FILE_VAR_RE = re.compile(r"\$\{?(\w+)\}?")
+WORD_RE = re.compile(r"<+|(?:\"(?:[^\"\\]|\\.)*\"|'[^']*'|\\.|[^\s\"'\\<])+", re.S)
+
+# grep, rg, ag and jq take a pattern before their files. Options with a value, per tool: one that is missing here is
+# read as a switch, so its value counts as the pattern and the pattern as a file, which errs on blocking.
+SEARCH_TAKES = {
+    "grep": set("e f m A B C D d regexp file max-count after-context before-context context include exclude "
+                "exclude-dir exclude-from".split()),
+    "rg": set("e f g m r t T A B C E M d j regexp file glob iglob max-count replace type type-not after-context "
+              "before-context context encoding max-columns max-depth threads ignore-file color colors sort sortr".split()),
+    "ag": set("G g m p W file-search-regex max-count ignore ignore-dir path-to-ignore depth width".split()),
+    "jq": {"f", "from-file", "indent"},
+}
+SEARCH_NAMES = {  # options that print file names or counts, not lines
+    "grep": set("l L c q files-with-matches files-without-match count quiet silent".split()),
+    "rg": set("l c q files-with-matches files-without-match count count-matches quiet files".split()),
+    "ag": set("l L c g files-with-matches files-without-matches count".split()),
+    "jq": set(),
+}
+SEARCH_TOOLS = {"grep": "grep", "egrep": "grep", "fgrep": "grep", "zgrep": "grep", "rg": "rg", "ag": "ag", "jq": "jq"}
 # What curl and wget send: everything except URLs, client certificates, config and output files.
 NOT_SENT_RE = re.compile(r"(?:^|\s)(?:-[EKoO]|--(?:cert|key|cacert|capath|proxy-cert|proxy-key|netrc-file|config|output|"
                          r"output-document|certificate|private-key|ca-certificate))(?:=|\s+)(?:\"[^\"]*\"|'[^']*'|\S+)")
@@ -573,7 +658,8 @@ SAFE_ENV_SUFFIX = re.compile(r"(?i)\.(?:example|sample|template|dist|defaults)$"
 GLOB_SECRET_RE = re.compile(r"(?i)\.env(?!\.(?:example|sample|template|dist|defaults))|\.(?:pem|key|keystore|p12|pfx)\b|"
                             r"keystores|id_(?:rsa|ed25519|ecdsa)|UTC--|_history")
 HEREDOC_RE = re.compile(r"<<-?[ \t]*(['\"]?)([A-Za-z_]\w*)\1[^\n]*\n(.*?)(?:\n[ \t]*\2[ \t]*(?:\n|$)|$)", re.S)
-BARE_EXPR_RE = re.compile(r"(?i)^(?:\$|\"|@\"|\(|\[(?:System\.)?Environment\]|\[[\w.]+\]\s*\$)")
+BARE_EXPR_RE = re.compile(r"(?i)^(?:\$|\"|@\"|\(|'[^']*'\s*-f\s|-join\s|\[string\]::\w+\(|"
+                          r"\[(?:System\.)?Environment\]|\[[\w.]+\]\s*\$)")
 BARE_SAFE_RE = re.compile(r"(?i)\s-(?:eq|ne|gt|lt|ge|le|c?match|notmatch|c?like|notlike|contains|notcontains|in|notin|"
                           r"is|isnot)\b|\.(?:Length|Count)\b")  # prints a boolean or a number, not the value
 ASSIGN_RE = re.compile(r"^\$[\w:{}]+\s*[-+*/.]?=(?!=)")
@@ -620,9 +706,6 @@ def split_subshells(seg: str) -> tuple[str, list[str]]:
     return "".join(out), bodies
 
 
-QUOTE_SPANS_RE = re.compile(r"\"(?:[^\"\\`]|[\\`].)*\"|'[^']*'")
-
-
 def mask_single_quoted(seg: str) -> str:
     """Blank '...' spans that are not inside "..." (inside double quotes the shell still expands)."""
     return QUOTE_SPANS_RE.sub(lambda m: "''" if m.group(0)[0] == "'" else m.group(0), seg)
@@ -652,14 +735,111 @@ def pipeline(cmd: str) -> list[tuple[str, bool, bool]]:
         seg, sep = parts[i]
         following = parts[i + 1][0] if sep == "|" and i + 1 < len(parts) else ""
         onward = bool(following) and (leading_word(following) != "tee" or onward)
-        opened = bool(following) and (bool(NAMES_READ_RE.match(following)) or opened)
+        opened = bool(following) and (opened or bool(NAMES_READ_RE.match(following)) or (
+            leading_word(following) in ("cat", "type")  # PowerShell: Get-ChildItem .env | cat
+            and leading_word(seg) in ("get-childitem", "gci", "dir", "get-item", "gi")))
         out.append((seg, onward, opened))
     return out[::-1]
 
 
-def secret_globs(word: str, seg: str) -> list[str]:
-    values = [v.strip("\"'") for v in (INCLUDE_ARG_RE if word == "grep" else GLOB_ARG_RE).findall(seg)]
-    return [v for v in values if not v.startswith("!") and GLOB_SECRET_RE.search(v)]
+def search_args(words: list[str]) -> tuple[list[str], list[str], set[str]]:
+    """(patterns, files and globs it searches, options) of a grep, rg, ag or jq command."""
+    tool = SEARCH_TOOLS[command_name(words[0])]
+    takes = SEARCH_TAKES[tool]
+    patterns, files, plain, options = [], [], [], set()
+    args = iter([re.sub(r"[\"']", "", w) for w in words[1:]])
+    for a in args:
+        if a.startswith("<"):  # < file, but <<< text
+            source = next(args, "")
+            files += [source] if a == "<" else []
+        elif a == "--":
+            plain += args
+        elif a == "-" or not a.startswith("-"):
+            plain.append(a)
+        else:
+            if a.startswith("--"):
+                name, eq, value = a[2:].partition("=")
+                if tool == "grep" and len(name) > 2:  # GNU tools accept --inc for --include
+                    name = next((o for o in takes if o.startswith(name)), name)
+                found = [(name, value if eq or name not in takes else next(args, ""))]
+            else:
+                cut = next((i for i, c in enumerate(a) if i and c in takes), len(a))
+                found = [(c, "") for c in a[1:cut]]
+                if cut < len(a):
+                    found.append((a[cut], a[cut + 1:].lstrip("=") or next(args, "")))
+            for name, value in found:
+                options.add(name)
+                if name not in takes:
+                    continue
+                if name in ("e", "regexp"):
+                    patterns.append(value)
+                elif name in ("f", "file", "from-file"):
+                    patterns.append("")
+                    files.append(value)
+                elif name in ("g", "glob", "iglob", "include", "G", "file-search-regex") and value[:1] != "!":
+                    files.append(value)
+    if not patterns and plain:
+        patterns.append(plain.pop(0))
+    return patterns, files + plain, options
+
+
+def opened_files(seg: str, readers: set[str], names_opened: bool) -> list[str]:
+    """Secret files opened by the first command of seg that is in readers."""
+    words = [m.group(0) for m in WORD_RE.finditer(seg)]
+    start = next((i for i, w in enumerate(words) if command_name(w) in readers), None)
+    if start is None:
+        return []
+    words, name = words[start:], command_name(words[start])
+    if name in SEARCH_TOOLS:
+        patterns, files, options = search_args(words)
+        names_only = options & SEARCH_NAMES[SEARCH_TOOLS[name]]
+        if names_only and not names_opened:
+            return []
+        if names_opened and not files and not names_only and not options & {"v", "invert-match"}:
+            files = patterns  # ls -a | grep .env | xargs cat
+        return secret_files(" " + " ".join(files)) or [f for f in files if re.search(r"[*?\\$^]", f)
+                                                       and GLOB_SECRET_RE.search(f)]
+    if name in IN_PLACE_RES and IN_PLACE_RES[name].search(" ".join(w for w in words if w[0] not in "\"'")) and "/dev/" not in seg:
+        return []
+    return secret_files(" " + " ".join(w for w in words[1:] if not re.search(r"\s", w)))
+
+
+def secret_read(seg: str, word: str, printing: bool, piped_on: bool, names_opened: bool, whole: bool) -> str | None:
+    """Reason when seg puts a secret file in the transcript. whole: seg is a complete command, so a reader that
+    follows other words counts too."""
+    outer = QUOTE_SPANS_RE.sub("''", split_subshells(seg)[0])
+    if DISCARD_RE.search(outer) and not re.search(r">&\s*2|/dev/(?:std|tty)", outer):
+        return None
+    read = REDIRECT_RE.sub(" ", seg)
+    flags = QUOTE_SPANS_RE.sub("''", read)
+    copy = COPY_TO_RE.match(read.lstrip("( "))
+    if copy:
+        files = secret_files(" " + copy.group(1))
+    elif word in SEARCH_TOOLS:
+        files = opened_files(read, {word}, names_opened)
+    elif word in IN_PLACE_RES and IN_PLACE_RES[word].search(flags) and "/dev/" not in read:
+        files = []
+    elif word in TEXT_WORDS and not (piped_on or READ_CALL_RE.search(read) or READER_RE.search(flags[len(word):])
+                                     or SUBSHELL_RE.search(flags) or re.search(r"\$\(|`", mask_single_quoted(read))):
+        files = []
+    else:
+        files = secret_files(read)
+    if files and (word in READ_WORDS or printing or seg.lstrip().startswith("<")
+                  or READ_CALL_RE.search(flags if whole else seg)
+                  or (word in ("perl", "ruby") and PERL_PRINT_RE.search(flags))):
+        return f"reads secret file {files[0]} into the transcript. Use the tool that consumes it."
+    if names_opened and files and word not in ("find", "fd", "fdfind"):
+        return f"hands the name of a secret file ({files[0]}) to a command that reads it."
+    if word in ("find", "fd", "fdfind") and (names_opened or FIND_READ_RE.search(read)):
+        found = LEFT_OUT_RE.sub(" ", read)
+        named = secret_files(found) or GLOB_SECRET_RE.findall(found)
+        if named:
+            return f"hands the name of a secret file ({named[0]}) to a command that reads it."
+    if whole and word not in TEXT_WORDS | {"git"} | READ_WORDS and read.count('"') % 2 == 0:
+        files = opened_files(split_subshells(read)[0], WRAPPED_WORDS, names_opened)
+        if files:
+            return f"reads secret file {files[0]} into the transcript. Use the tool that consumes it."
+    return None
 
 
 def secret_files(text: str) -> list[str]:
@@ -688,7 +868,7 @@ def check_heredocs(cmd: str) -> str | None:
     return None
 
 
-def check_secret_echo(cmd: str, depth: int = 0) -> str | None:
+def check_secret_echo(cmd: str, depth: int = 0, whole: bool = False) -> str | None:
     if depth > 6:
         return "nests $(...) too deep to check for printed secrets."
     reason = check_heredocs(cmd)
@@ -696,7 +876,13 @@ def check_secret_echo(cmd: str, depth: int = 0) -> str | None:
         return reason
     aliases: dict[str, bool] = {}  # k=$PRIVATE_KEY; echo $k  (name -> referenced only as $name)
     literal: set[str] = set()  # names assigned a visible literal (RPC=http://127.0.0.1:8545, for R in url...)
+    held: dict[str, str] = {}  # names that hold the name of a secret file: f=.env, for f in .env
+    printed = False  # a variable was printed since the last while: while read l; do echo $l; done < .env
+    traced = False  # set -x prints every command with its variables filled in
+    indirect = "${!" in cmd and ("compgen" in cmd or any(map(SECRET_NAME_RE.match, re.findall(r"\w+", cmd))))
     keys_only = not DYNAMIC_ENV_RE.search(cmd)
+    if ENV_LOOP_RE.search(cmd):
+        return "prints environment variables in a loop (holds RPC URLs and API keys)."
     for seg, piped_on, names_opened in pipeline(cmd):
         word = leading_word(seg)
         vis, bodies = split_subshells(seg)  # echo "$(cast call ... --rpc-url $RPC)" prints cast's output
@@ -705,34 +891,66 @@ def check_secret_echo(cmd: str, depth: int = 0) -> str | None:
         am = ALIAS_ASSIGN_RE.match(seg.strip())
         rhs = seg.strip()[am.end():].strip() if am else ""
         sub = re.match(r"[\"']?(?:\$\((.*)\)|`(.*)`)[\"']?;?$", rhs, re.S) if am else None
+        taken = (sub.group(1) or sub.group(2) or "") if sub else ""
+        if not sub and seg.strip().startswith("$") and (secret_files(" " + rhs) or ENV_DUMP_RE.match(rhs)):  # $x = gc .env
+            taken = rhs
         if am and PURE_REF_RE.match(rhs) and secret_refs(rhs):
             aliases[am.group(1)] = bool(re.match(r"[\"']?(?:\$|\[)", rhs)) or seg.strip().startswith("$")
             literal.discard(am.group(1))
-        elif sub and any(check_secret_echo(v, depth + 1) for v, _ in shell_variants(sub.group(1) or sub.group(2) or "")):
+        elif am and (copied := re.fullmatch(r"[\"']?\$\{?(\w+)\}?[\"']?", rhs)) and copied.group(1) in aliases:  # y=$x
+            aliases[am.group(1)] = True
+            literal.discard(am.group(1))
+        elif taken and any(check_secret_echo(v, depth + 1, whole) for v, _ in shell_variants(taken)):
             # X=$(powershell -c "[Environment]::GetEnvironmentVariable('RPC_URL',...)") holds the secret itself
             aliases[am.group(1)] = True
             literal.discard(am.group(1))
         elif am and rhs and LITERAL_RHS_RE.match(rhs):
             literal.add(am.group(1))
             aliases.pop(am.group(1), None)
+        if am:
+            held.pop(am.group(1), None)
+            if secret_files(" " + rhs) and am.group(1) not in aliases:  # f=.env, F="$HOME/.env", f=$(find . -name .env)
+                held[am.group(1)] = secret_files(" " + rhs)[0]
+        for name in re.findall(r"\w+", " ".join(DESTRUCTURED_RE.findall(seg))):
+            if SECRET_NAME_RE.match(name):
+                aliases[name] = False
+        load = LOAD_RE.match(seg)
+        if load and secret_files(load.group(2)):
+            aliases[load.group(1)] = True
         fm = FOR_LITERAL_RE.match(seg.strip())
         if fm:
             literal.add(fm.group(1))
-        fm = re.match(r"for\s+([A-Za-z_]\w*)\s+in\s+(.*)", seg.strip())
-        if fm and [r for r in secret_refs(split_subshells(fm.group(2))[0]) if r not in literal]:
-            # for R in $ETHEREUM_RPC_URL: R holds the secret (for n in $(cast ... $RPC) holds cast's output)
-            aliases[fm.group(1)] = True
-            literal.discard(fm.group(1))
+        fm = FOR_RE.match(seg.strip())
+        if fm:
+            listed, inner = split_subshells(fm.group(2))
+            if ([r for r in secret_refs(listed) if r not in literal]
+                    or any(secret_files(" " + b) and check_secret_echo(b, depth + 1, whole) for b in inner)
+                    or opened_files(listed, WRAPPED_WORDS, False)):
+                # for R in $ETHEREUM_RPC_URL, for l in $(cat .env): it holds the secret
+                aliases[fm.group(1)] = True
+                literal.discard(fm.group(1))
+            elif secret_files(" " + fm.group(2)):  # for f in .env, for f in $(ls .env*)
+                held[fm.group(1)] = secret_files(" " + fm.group(2))[0]
         refs = [r for r in refs if r not in literal]
         refs += [a for a, dollar in aliases.items()
                  if re.search(rf"(?<![\w.]){r'[$][{{]?(?:env:)?' if dollar else ''}{re.escape(a)}\b", vis)]
-        printing = word in ECHO_WORDS or PRINT_CALL_RE.search(vis)
+        # In a whole command, quoted text is data (a commit message) or a nested command checked on its own.
+        printing = word in ECHO_WORDS or PRINT_CALL_RE.search(QUOTE_SPANS_RE.sub("''", vis) if whole else vis)
+        trace = TRACE_RE.match(seg.strip())
+        if trace:
+            traced = "-" in trace.groups()
+        if whole and (traced or TRACED_SHELL_RE.match(seg)):
+            shown = refs or (secret_files(seg) if SOURCED_RE.match(seg) else [])
+            if shown:
+                return f"prints {shown[0]}: tracing (set -x) shows every command with its variables filled in."
+        if printing and indirect and INDIRECT_RE.search(vis):
+            return "prints a variable by its name (${!name}), and this command names a secret variable."
         if refs and printing:
             return (f"prints secret variable {refs[0]} (a prefix or sed-redacted copy counts). Pass it to the tool "
                     f"that needs it; to show it is set, print ${{{refs[0]}:+set}}, ${{#{refs[0]}}} or [bool]$env:NAME.")
-        bare = re.sub(r"\s+\d?>>?\s*\S+\s*$", "", vis.strip())
+        bare = re.sub(r"(?<!\s)\s+\d?>>?\s*\S+\s*$", "", vis.strip())
         bare_refs = [r for r in secret_refs(bare, literal_single_quotes=True) if r not in literal] + [a for a in aliases if re.fullmatch(
-            rf"\$\{{?{re.escape(a)}\}}?", bare.strip("\"'"))]
+            rf"\$\{{?{re.escape(a)}\}}?(?:\[[^\]]*\])?", bare.strip("\"'"))]
         unwrapped = bare.lstrip("( \t")  # bash (cmd ...) is a subshell; PowerShell ($x) still prints
         vc = VAR_CMD_RE.match(bare)
         bare_expr = (BARE_EXPR_RE.match(unwrapped if bare.startswith("(") else bare) and not ASSIGN_RE.match(bare)
@@ -743,10 +961,10 @@ def check_secret_echo(cmd: str, depth: int = 0) -> str | None:
                     f"Assign it to a variable and pass that to the tool; [bool](...) shows it is set.")
         if printing or bare_expr:
             for body in bodies:
-                reason = check_secret_echo(body, depth + 1)
+                reason = check_secret_echo(body, depth + 1, whole)
                 if reason:
                     return reason
-        if ((ENV_DUMP_RE.match(bare.strip("() ")) or (ENV_DUMP_ANY_RE.search(seg) and printing))
+        if ((ENV_DUMP_RE.match(bare.strip("() ")) or ENV_DUMP_RE.match(bare) or (ENV_DUMP_ANY_RE.search(seg) and printing))
                 and not (keys_only and KEYS_ONLY_RE.search(seg))):  # .Keys lists names only
             return "dumps environment variables (holds RPC URLs and API keys). Read one non-secret variable by name."
         if word not in ("grep", "rg", "ag", "git", "findstr") and (
@@ -755,34 +973,18 @@ def check_secret_echo(cmd: str, depth: int = 0) -> str | None:
         m = PRINTENV_RE.search(vis)  # U=$(printenv X | sed ...) keeps it in U; echo $(printenv X) is caught via bodies
         if m and SECRET_NAME_RE.match(m.group(1)):
             return f"prints secret variable {m.group(1)}."
-        read = REDIRECT_RE.sub(" ", seg)
-        flags = QUOTE_SPANS_RE.sub("''", read)
-        copy = COPY_TO_RE.match(read)
-        if copy:
-            read = " " + copy.group(1)
-        elif word in ("grep", "rg", "ag"):  # the first argument is a pattern; -q, -l and -c print no lines
-            globs = secret_globs(word, read)
-            read = EXCLUDE_ARG_RE.sub(" ", read)
-            if GREP_SILENT_RE.search(flags) and not names_opened:
-                read = ""
-            elif globs:
-                return f"searches secret files ({globs[0]}), which puts their contents in the transcript."
-            elif not GREP_FLAG_ARG_RE.search(flags):
-                read = GREP_PATTERN_RE.sub(r"\1", read, count=1)
-        elif word == "sed" and re.search(r"\s(?:-[a-zA-Z]*i|--in-place)", flags):
-            read = ""
-        elif (word in TEXT_WORDS and not SUBSHELL_RE.search(read) and not READ_CALL_RE.search(read)
-              and not READER_RE.search(read[len(word):]) and not piped_on):
-            read = ""
-        files = secret_files(read)
-        if files and (word in READ_WORDS or printing or READ_CALL_RE.search(seg) or seg.lstrip().startswith("<")):
-            return f"reads secret file {files[0]} into the transcript. Use the tool that consumes it."
-        if names_opened or (word == "find" and FIND_READ_RE.search(read)):
-            named = secret_files(read) or (GLOB_SECRET_RE.findall(read) if word == "find" else [])
-            if named:
-                return f"hands the name of a secret file ({named[0]}) to a command that reads it."
+        printed = word not in ("while", "until") and (printed or bool(printing and "$" in vis))
+        if word == "done" and printed and secret_files(seg):
+            return f"prints secret file {secret_files(seg)[0]} line by line."
+        text = FILE_VAR_RE.sub(lambda m: held.get(m.group(1), m.group(0)), seg) if held else seg
+        reason = not (fm and whole) and secret_read(
+            text, word, bool(printing) and word not in ("git", "gh"), piped_on, names_opened,
+            whole and not (am and seg.strip().startswith("$")))
+        if reason:
+            return reason
         if HTTP_CLIENT_RE.search(vis) and word not in ECHO_WORDS | READER_WORDS:
-            sent = URL_RE.sub(" ", NOT_SENT_RE.sub(" ", REDIRECT_RE.sub(" ", vis)))
+            sent = REDIRECT_RE.sub(" ", vis if "wget" in vis else re.sub(r"\s-O(?=\s)", " ", vis))  # curl -O has no value
+            sent = URL_RE.sub(" ", NOT_SENT_RE.sub(" ", sent))
             files = secret_files(SENT_FROM_RE.sub(" ", sent))
             if files:
                 return f"uploads secret file {files[0]}."
@@ -905,8 +1107,9 @@ def strings_in(obj, key=None):
             yield from strings_in(v, key)
 
 
-BROADCASTY_RE = re.compile(r"(?i)--broad" r"cast|cast(?:\.exe)?\W{0,3}\s+(?:send|publish|batch-send|s|p|bs)\b|"
-                           r"_send\w*|forge\W{0,3}\s+(?:create|c)\b")
+BROADCASTY_RE = re.compile(r"(?i)--broad" r"cast|cast(?:\.exe)?\W{0,3}\s+(?:send|publish|batch-send|s|p|bs|erc20|erc4626|"
+                           r"vault|safe|tip\d+|keychain|kc|wallet|w)\b|_send\w*|forge\W{0,3}\s+(?:create|c)\b|"
+                           r"\b(?:hardhat|truffle|brownie|ape)\b.{0,300}--network")
 SECRETY_RE = re.compile(  # deliberately broad: only consulted when the guard itself has failed
     r"(?i)private.?key|priv_?key|mnemonic|seed.?phrase|recovery.?phrase|api.?key|secret|passw(?:or)?d|passphrase|"
     r"credential|token|bearer|(?:rpc|node|alchemy|infura)\w*_url|_(?:pk|sk|key|pat)\b|[$:{]pk\b|"
@@ -937,16 +1140,52 @@ def command_text(tool: str, ti: dict) -> str:
     return "\n".join(parts)
 
 
+COMMENT_RE = re.compile(rf"({QUOTE_SPANS_RE.pattern})|(?<!\S)#[^\n]*")
+HASH_RE = re.compile(r"(?<!\S)#")
+CMD_SHELL_RE = re.compile(r"(?i)\bcmd(?:\.exe)?[\"']?\s+/")  # cmd has no # comments
+ASSIGNED_RE = re.compile(r"(?:^|[\s;&|(])\$?([A-Za-z_]\w*)\s*=\s*(?:\"([^\"\n]*)\"|'([^'\n]*)'|([^\s;&|\"']+))")
+
+
+def without_comments(cmd: str) -> str:
+    """An RPC URL in a comment is not a target: cast send ... # --rpc-url http://127.0.0.1:8545"""
+    return COMMENT_RE.sub(lambda m: m.group(1) or "", cmd) if "#" in cmd else cmd
+
+
+def without_plain_comments(cmd: str) -> str:
+    """Comments may mention a send or a secret file. One that holds a quote stays: it could be part of a string."""
+    lines = cmd.split("\n")
+    for i, line in enumerate(lines):
+        m = HASH_RE.search(line, max(map(line.rfind, "\"'`")) + 1) if "#" in line else None
+        if m:
+            lines[i] = line[:m.start()]
+    return "\n".join(lines)
+
+
+def with_named_tools(cmd: str) -> str:
+    """CAST=~/.foundry/bin/cast; $CAST send ... with the variable replaced by what it holds."""
+    held = {}
+    for name, *values in ASSIGNED_RE.findall(cmd):
+        value = "".join(values)
+        if value and command_name(value.split()[0] if value.split() else "") in ("cast", "forge"):
+            held[name] = value
+    for name, value in list(held.items())[:5]:
+        cmd = re.sub(rf"[\"']?\$\{{?{name}\}}?(?!\w)[\"']?", lambda m: value, cmd)
+    return cmd
+
+
 def check_command(command: str) -> str | None:
+    if "#" in command and not CMD_SHELL_RE.search(command):
+        command = without_plain_comments(command)
     for v, captured in shell_variants(command):
         despliced, concat = DESPLICE_RE.sub("", v), CONCAT_RE.sub("", v)
         # Both readings of quoted separators are checked: which quotes pair up depends on the shell.
         joined, joined_despliced = (join_quoted(blank_data_heredocs(t)) for t in (v, despliced))
-        readings = dict.fromkeys((v, despliced, SQUASH_RE.sub("", v), joined, joined_despliced, SQUASH_RE.sub("", joined)))
+        readings = dict.fromkeys((v, despliced, SQUASH_RE.sub("", v), joined, joined_despliced, SQUASH_RE.sub("", joined),
+                                  without_comments(v), with_named_tools(without_comments(v))))
         reason = next(filter(None, map(check_broadcast, readings)), None)
         if not reason and not captured:
             reason = (check_secret_echo(v) or (despliced != v and check_secret_echo(despliced)) or
-                      (concat != v and check_secret_echo(concat)))
+                      (concat != v and check_secret_echo(concat)) or check_secret_echo(shell_text(v), whole=True))
         if reason:
             return reason
     return None
