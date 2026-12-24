@@ -42,6 +42,7 @@ import os
 import re
 import socket
 import sys
+import time
 import urllib.parse
 import urllib.request
 
@@ -365,10 +366,15 @@ def rpc_targets(rest: str, whole: str) -> list[tuple[str, str]]:
     return out
 
 
+STARTED = time.monotonic()
+
+
 @functools.lru_cache(maxsize=None)
 def probe_local(url: str) -> str:
     """'free' when the connection is refused, 'dev' for anvil/hardhat/ganache, 'unknown' when the port
     cannot be checked, else 'other'."""
+    if time.monotonic() - STARTED > 5:  # several slow ports must not outlast the hook timeout
+        return "unknown"
     u = urllib.parse.urlsplit(re.sub(r"(?i)^ws", "http", url))
     host = (u.hostname or "127.0.0.1").strip("[]")
     port = u.port or (443 if u.scheme == "https" else 80)
@@ -533,7 +539,7 @@ SECRET_FILE_RE = re.compile(
     r"id_(?:rsa|ed25519|ecdsa)|\.secret|\.netrc|\.(?:bash|zsh)_history|ConsoleHost_history\.txt|"
     r"\.foundry[\\/]+keystores[\\/]+[^\s'\"|;&<>]+|/proc/[\w$*]+/environ)(?=$|[\s'\")\],;*])")
 # A file that is only written to prints nothing: echo PORT=3000 > .env, cp .env.example .env
-REDIRECT_RE = re.compile(r"\d?>>?\s*(?:\"[^\"]*\"|'[^']*'|[^\s;&|<>]+)")
+REDIRECT_RE = re.compile(r"(?<![=-])\d?>>?\s*(?:\"[^\"]*\"|'[^']*'|[^\s;&|<>]+)")
 COPY_TO_RE = re.compile(r"(?i)^\s*(?:cp|copy|copy-item|cpi)\s+(?:-[a-su-z]+\s+)*(\"[^\"]*\"|'[^']*'|[^\s-]\S*)\s+"
                         r"(?:\"[^\"]*\"|'[^']*'|[^\s-]\S*)\s*$")
 # Commands that print or write the name of a file they are given, not its contents.
@@ -541,7 +547,10 @@ TEXT_WORDS = {"echo", "printf", "print", "puts", "write-output", "write-host", "
               "add-content", "out-file"}
 READER_RE = re.compile(r"(?i)(?<![\w.-])(?:" + "|".join(sorted(READ_WORDS)) + r")(?![\w.-])|<")
 GREP_PATTERN_RE = re.compile(r"(?i)^(.*?\b(?:grep|rg|ag|findstr)(?:\.exe)?\s+(?:-\S+\s+)*)(?:\"[^\"]*\"|'[^']*'|\S+)")
-GREP_SILENT_RE = re.compile(r"(?<!\S)(?:-(?!-)[A-Za-z]*[qlc][A-Za-z]*|--quiet|--count|--files-with-matches)(?!\S)")
+# -q, -l or -c, but not the value of another flag (rg -tcpp, grep -eclient)
+GREP_SILENT_RE = re.compile(r"(?<!\S)(?:-(?!\w*[efgtmjrdABCDGMT])\w*[qlc]\w*|--quiet|--count|--files-with-matches)(?!\S)")
+GREP_FLAG_ARG_RE = re.compile(r"(?<!\S)-(?:[A-Za-z]*[efgG]|-(?:reg|fil|i?glob|inc))")  # -e KEY, -g .env: no pattern to skip
+PIPED_ON_RE = r"\s*\|(?!\||\s*(?:sudo\s+)?tee\b)"  # echo .env | xargs cat
 # What curl and wget send: everything except URLs, client certificates, config and output files.
 NOT_SENT_RE = re.compile(r"(?:^|\s)(?:-[EKoO]|--(?:cert|key|cacert|capath|proxy-cert|proxy-key|netrc-file|config|output|"
                          r"output-document|certificate|private-key|ca-certificate))(?:=|\s+)(?:\"[^\"]*\"|'[^']*'|\S+)")
@@ -715,14 +724,19 @@ def check_secret_echo(cmd: str, depth: int = 0) -> str | None:
         if m and SECRET_NAME_RE.match(m.group(1)):
             return f"prints secret variable {m.group(1)}."
         read = REDIRECT_RE.sub(" ", seg)
+        flags = QUOTE_SPANS_RE.sub("''", read)
         copy = COPY_TO_RE.match(read)
         if copy:
             read = " " + copy.group(1)
-        elif word in ("grep", "rg", "ag", "findstr"):  # the first argument is a pattern; -q, -l and -c print no lines
-            read = "" if GREP_SILENT_RE.search(read) else GREP_PATTERN_RE.sub(r"\1", read, count=1)
-        elif word == "sed" and re.search(r"\s(?:-[a-zA-Z]*i|--in-place)", read):
+        elif word in ("grep", "rg", "ag"):  # the first argument is a pattern; -q, -l and -c print no lines
+            if GREP_SILENT_RE.search(flags):
+                read = ""
+            elif not GREP_FLAG_ARG_RE.search(flags):
+                read = GREP_PATTERN_RE.sub(r"\1", read, count=1)
+        elif word == "sed" and re.search(r"\s(?:-[a-zA-Z]*i|--in-place)", flags):
             read = ""
-        elif word in TEXT_WORDS and not READ_CALL_RE.search(read) and not READER_RE.search(read[len(word):]):
+        elif (word in TEXT_WORDS and not SUBSHELL_RE.search(read) and not READ_CALL_RE.search(read)
+              and not READER_RE.search(read[len(word):]) and not re.search(re.escape(seg) + PIPED_ON_RE, cmd)):
             read = ""
         files = secret_files(read)
         if files and (word in READ_WORDS or printing or READ_CALL_RE.search(seg) or seg.lstrip().startswith("<")):
@@ -732,11 +746,13 @@ def check_secret_echo(cmd: str, depth: int = 0) -> str | None:
             files = secret_files(SENT_FROM_RE.sub(" ", sent))
             if files:
                 return f"uploads secret file {files[0]}."
-            keys = [r for r in secret_refs(vis, literal_single_quotes=True) if KEY_NAME_RE.search(r)]
+            plain = [b for b in bodies if PURE_REF_RE.match(b.strip())]  # "...&apikey=$($env:KEY)" is the variable itself
+            keys = [r for r in secret_refs(vis, literal_single_quotes=True) + secret_refs(" ".join(plain))
+                    if KEY_NAME_RE.search(r)]
             if keys:
                 return f"sends secret variable {keys[0]} over the network."
             for body in bodies:
-                reason = check_secret_echo(body, depth + 1)
+                reason = body not in plain and check_secret_echo(body, depth + 1)
                 if reason:
                     return reason
         m = WALLET_RE.search(seg)
@@ -857,7 +873,8 @@ SECRETY_RE = re.compile(  # deliberately broad: only consulted when the guard it
     r"\.env\b|keystore|id_(?:rsa|ed25519|ecdsa)|\.(?:pem|key|p12|pfx|netrc)\b|UTC--|_history|/environ\b|"
     r"\bprintenv\b|\bos\.environ\b|process\.env\b|\benv:|GetEnvironmentVariable|\\Environment\b|"
     r"\"command\"\s*:\s*\"\s*(?:env|set|export|declare)\b|cast\W{1,3}(?:wallet|w)\b|"
-    r"\bsk-[a-z0-9]|\bgh[pousr]_|\b(?:AKIA|ASIA)[0-9A-Z]{16}|\bAIza|\bxox[abposr]-|\bhf_|\bnpm_|\b[sr]k_live_|\beyJ|"
+    r"(?:\b|\\[nrt])(?:sk-[a-z0-9]|gh[pousr]_|(?:AKIA|ASIA)[0-9A-Z]{16}|AIza|xox[abposr]-|hf_|npm_|[sr]k_live_|eyJ|glpat-|"
+    r"\d{8,10}:AA)|"  # the input is raw JSON here: a line break before a token is the two characters \n
     rf"(?:{PROVIDERS})/|://[^\s/@]*:[^\s/@]+@|(?<![0-9a-f])(?:0x)?[0-9a-f]{{64}}(?![0-9a-f])")
 MAX_COMMAND = 100_000  # longer broadcast-looking commands fail closed instead of risking a hook timeout
 COMMAND_FIELDS = {"command", "cmd", "commands", "script", "code", "function", "expression", "argv", "args"}

@@ -62,13 +62,13 @@ echo '{"tool_name":"Bash","tool_input":{"command":"cast block-number --rpc-url m
 python tests/test_tx_guard.py
 ```
 
-`python -m pytest -q tests/test_tx_guard.py` also works. There are 375 cases: 242 that must be blocked and 133 that must pass. Each one starts the hook in a fresh process, so the run takes a minute or two and prints nothing until the end. The commands in the cases are never executed.
+`python -m pytest -q tests/test_tx_guard.py` also works. There are 399 cases: 264 that must be blocked and 135 that must pass. Each one starts the hook in a fresh process, so the run takes a minute or two and prints nothing until the end. The commands in the cases are never executed.
 
 ## How it works
 
 1. Claude Code sends the tool call as JSON on stdin. The hook collects the shell command, or the command-like fields of an MCP tool.
 2. It unwraps the command: line continuations, spliced quotes, nested shells, `eval` and base64 are expanded into plain variants, and each one is checked.
-3. For a sending command, it finds every RPC target. Variables, named networks and remote URLs are blocked. A loopback URL passes if the connection is refused (nothing is listening) or if the node identifies itself as anvil, hardhat or ganache.
+3. For a sending command, it finds every RPC target. Variables, named networks and remote URLs are blocked. A loopback URL passes if the connection is refused (nothing is listening) or if the node identifies itself as anvil, hardhat or ganache. Port checks stop after about five seconds, and the call is then blocked.
 4. It looks for commands that print secret variables, dump the environment or read secret files.
 5. It scans every string in the tool input for literal keys and tokens. Text being removed by an edit is skipped.
 6. Exit code 2 blocks the call, and the reason on stderr goes back to the agent.
@@ -80,7 +80,7 @@ python tests/test_tx_guard.py
 - The local chain is checked before the command runs, so something that starts forwarding on that port in between is missed.
 - Hardhat, Truffle, Brownie and Ape commands without `--network` pass, and so do custom Hardhat tasks, even if they reach a live network.
 - A 64-digit hex key without a label passes, because it looks the same as a transaction hash. So does an unlabelled seed phrase.
-- Secret files and variables are matched by name. These pass: `.envrc`, `~/.aws/credentials`, `$DATABASE_URL`, `git add .env`, a recursive search (`grep -r PRIVATE_KEY .`), a partial glob (`cat .en*`), a file name held in a variable, and a secret file sent with `tar`, `scp` or `nc`.
+- Secret files and variables are matched by name. These pass: `.envrc`, `~/.aws/credentials`, `$DATABASE_URL`, `git add .env`, a recursive search (`grep -r PRIVATE_KEY .`), a partial glob (`cat .en*`), a file name held in a variable or in a list file (`xargs cat < list`), and a secret file sent with `tar`, `scp` or `nc`.
 - Only EVM tools are recognised: Foundry, Hardhat, Truffle, Brownie, Ape, web3.py, ethers, viem and raw JSON-RPC. Solana and other command lines pass.
 - If the guard hits an internal error, it blocks input that looks like a broadcast or a secret. Ordinary calls still pass, so a risky call that does not look risky would get through.
 - It also blocks some harmless calls, such as sending to a local chain through a variable instead of a literal URL.
